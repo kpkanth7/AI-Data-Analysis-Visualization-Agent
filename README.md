@@ -1,125 +1,74 @@
 # Data Analysis Agent
 
-Upload a spreadsheet, explore its columns, and ask questions in plain language. Each calculated answer includes the dataset version, the SQL used, and downloadable evidence so you can check the result.
+A spreadsheet analysis workspace for asking questions in plain language and checking the answers. Upload a CSV or Excel file, review the data you want to publish, and ask about counts, totals, groups, or trends. Each calculated answer links back to the dataset version, read-only SQL, and downloadable evidence.
 
 **Deployed workspace** · _URL pending_
 
-## Workspace tour
+**Development** · [Local setup and verification](docs/local-development.md)
 
-| View | What you can do |
+## What you can do
+
+| View | What it does |
 | --- | --- |
-| **Data** | Upload CSV or values-only XLSX, compare the parsed and cleaned previews, and publish the version you want to analyze. Cleaning drops fully blank rows and exact duplicates. |
-| **Explorer** | Browse demos and your uploads, preview rows, and define what a row, date, or metric means for an uploaded version. Open that version in Chat. |
-| **Chat** | Pick a starter or write a question. Inspect the chart, table, sources, SQL, and CSV. Use **Follow up** or name an earlier answer and part. |
-| **History** | Sign in as the owner, reopen a saved conversation after refresh, and load earlier answers in its transcript. |
+| **Data** | Review an upload, compare its parsed and cleaned previews, and publish the version you want to analyze. |
+| **Explorer** | Browse rows and define what a row, date, or metric means. For example, define revenue as the sum of net sales and use that definition in Chat. |
+| **Chat** | Ask a question, narrow an earlier result, or refer to a specific answer and part. Inspect the chart or table, source versions, SQL, and CSV. |
+| **History** | Reopen an owner conversation after refresh, load older answers, and continue from stable answer numbers. |
 
-**Comparison** is a separate verification view. Select **Load verification fixture** to see the synthetic actuals and targets. The expected totals are **19.75 actual**, **9.25 target**, and **+10.50 difference**. The view shows the observed results and the CSV evidence.
+**Comparison** is a separate verification view. Its synthetic actuals and targets fixture should return **19.75 actual**, **9.25 target**, and a **+10.50 difference**. The view shows expected and observed group values side by side.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    Workspace["React workspace"] --> API["FastAPI<br/>Workspace access and dataset scope"]
+    API -->|Upload| Intake["pandas<br/>Parse and review"]
+    Intake -->|Publish version| Store[("PostgreSQL<br/>Datasets, definitions, and History")]
+    API -->|Chat| Plan["LangGraph<br/>Local rules and verified context"]
+    Plan -.-> Model["Optional LangChain planner<br/>Typed plan for harder questions"]
+    Plan --> Check["Validate versions, columns, and join keys"]
+    Check -->|SQLAlchemy read-only query| Store
+    Store -->|Verified result rows| Evidence["Answer, chart or table, and evidence CSV"]
+    Evidence --> Workspace
+    Store -.->|Authorized transcript| API
+```
+
+The workflow gives clear questions a local path and uses a typed model plan for harder wording when a provider is enabled. PostgreSQL calculates the result. A lookup must have unique keys and match every source row before the app includes its totals. The answer, chart or table, and CSV use the same verified rows.
+
+Follow-ups retrieve server-verified plans within the current workspace or owner conversation. The app rechecks source access before reusing evidence. Guest workspaces expire independently of their daily prompt quota, and Clear Chat retires the workspace while preserving that quota.
+
+### What went into building it
+
+| Layer | Tools and role |
+| --- | --- |
+| Browser and API | **React, TypeScript, and Vite** for the workspace. **FastAPI and Uvicorn** serve the interface and enforce guest and owner access. |
+| Planning and display | **LangGraph** coordinates planning, reads, and chart selection. **LangChain and Pydantic** handle structured plans from an optional model provider. **Clef Flash** is an optional chart selector for cases the local rules leave open. |
+| Data and evidence | **pandas** prepares upload previews. **SQLAlchemy and PostgreSQL** handle validated reads, versioned datasets, quotas, and owner History. |
+| Verification | **pytest** exercises known-answer cases against disposable PostgreSQL. **Playwright and Chrome** verify the guest and owner journeys. |
+
+## Evaluation and performance
+
+I evaluate changes against fixed synthetic datasets and known answers before testing a live model. A case passes when its numbers and source versions match the fixture, or when the app gives the expected clarification or rejection. I also check that displayed rows and CSV evidence agree.
+
+| Local conversation benchmark | Expected outcomes | Planner calls | API latency p50 / p95 |
+| --- | --- | --- | --- |
+| Guest, six runs through all ten prompts | 48/60 → **60/60** | 18 → 18 | 15.33 / 17.67 ms → 17.78 / 21.27 ms |
+| Owner, six runs of five follow-ups | 24/30 → **30/30** | 6 → 6 | 12.60 / 16.00 ms → 14.88 / 19.34 ms |
+
+The table compares the six-turn baseline with the implemented memory design. Timings are per-request wall time from warm, sequential FastAPI test-client calls with a deterministic planner and disposable PostgreSQL. p50 is the median and p95 shows the slower end of the measured requests. The added context resolved earlier references with the same number of planner calls. The new filtered follow-up needed a SQL read, and local response times rose.
+
+The production frontend build and **163 local tests** passed. Browser checks covered all ten guest prompts, Clear Chat and quota preservation, owner reload, and loading the oldest answer in a 101-turn transcript. Live-provider accuracy, token usage, and hosted latency are separate measurements still to be collected. [Known-answer cases](tests/planner_cases.py) · [Chart benchmark](scripts/benchmark_chart_routing.py)
+
+## Observability roadmap
+
+1. **Measure each stage.** On synthetic traffic, correlate the browser submission and rendered answer with API admission, planning, validation, PostgreSQL reads, and chart selection. Record durations, outcome codes, planner calls, and provider-reported tokens when available. Report p50 and p95 separately for local rules, model-assisted requests, and evidence reuse. Use an allowlist of trace fields and synthetic inputs for external experiments. [LangSmith trace masking](https://docs.langchain.com/langsmith/mask-inputs-outputs)
+2. **Compare traces and test runs.** Evaluate **LangSmith** first for replaying the fixed corpus as experiments alongside LangGraph traces. Evaluate **Langfuse** if an OpenTelemetry-based trace pipeline or a self-hosted option fits the project. Compare stage visibility, input masking, and token and cost reporting before choosing a tool. [LangSmith evaluation](https://docs.langchain.com/langsmith/evaluation-types) · [Langfuse tracing](https://langfuse.com/docs/observability/data-model) · [Langfuse usage tracking](https://langfuse.com/docs/observability/features/token-and-cost-tracking)
+3. **Judge speed alongside accuracy.** Require the known-answer and access checks to pass, then compare browser time to a visible answer and p95 latency on the same workload. Divide total provider spend by the number of correct answers, so failed requests still count toward cost. Record cold starts, warm responses, live inference, and hosted load separately.
+
+The current evaluation uses local fixtures and benchmarks. External tracing is planned.
 
 <a id="run-the-local-portfolio-prototype"></a>
 
-## Run locally
+## Run the project
 
-Use Python 3.11, Node 22, and PostgreSQL tools (`initdb` and `pg_ctl`). From the repository root, create an isolated Python environment and build the React UI.
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements-portfolio.txt
-npm --prefix frontend ci
-npm --prefix frontend run build
-```
-
-Start a disposable PostgreSQL instance on a private Unix socket, load the bundled sample datasets, and start the app on loopback.
-
-```bash
-portfolio_db="$(mktemp -d /tmp/daa-portfolio.XXXXXX)"
-LC_ALL=C initdb -D "$portfolio_db/db" -A trust -U portfolio_local --no-locale -E UTF8
-LC_ALL=C pg_ctl -D "$portfolio_db/db" -l "$portfolio_db/postgres.log" \
-  -o "-c listen_addresses='' -c unix_socket_directories=$portfolio_db -c unix_socket_permissions=0700" -w start
-export DATABASE_URL="postgresql+psycopg2://portfolio_local@/postgres?host=$portfolio_db"
-python -m scripts.setup_db --skip-vector-index
-python -m scripts.run_workspace
-```
-
-Open the [local workspace](http://127.0.0.1:8000). The bundled starters, supported counts and grouped totals, and Comparison work in a checkout with no provider credentials. For owner access, start with `python -m scripts.run_workspace --owner`, enter a fresh disposable password of at least 16 characters, and sign in through History.
-
-To update an existing local workspace database, run `python -m scripts.setup_db --schema-only` before starting the server. To stop the disposable setup, press Ctrl+C in the server terminal, then run `pg_ctl -D "$portfolio_db/db" -m fast -w stop` in the same shell.
-
-## Try a question
-
-Upload `orders.csv` in Data and publish the reviewed version.
-
-```csv
-region,amount
-North,12
-South,8
-North,-3
-```
-
-Ask **Total amount by region from orders**. The rows are **North 9** and **South 8**. Ask **What about North?** to narrow the result, or **Show answer 1 as a table** to return to both groups. **Sources and SQL** has the exact query and evidence CSV.
-
-In Explorer, a dataset definition can give a metric a business name and aliases. For example, define **Revenue** as the sum of `net_sales` in USD and add **turnover** as an alias. Chat uses the reviewed definition and records it with the evidence.
-
-## Chat, access, and retention
-
-- **Guest workspaces.** Guest tabs are isolated and share a browser quota of ten prompts per UTC day. There are five active upload slots, five admitted uploads and 50 MiB per day, and a 10 MiB per-file limit. An unrelated admitted message uses one prompt and receives a redirect.
-- **Reset and expiry.** Clear Chat and guest reload start a new workspace with the same daily quota and reset time. A workspace ends after 30 minutes of inactivity or 24 hours from opening. Old uploads and evidence lose access when the workspace ends.
-- **Follow-ups.** Guests have up to ten completed turns of verified plans in the active workspace. The owner planner can use six recent turns and four preceding turns in compact form. Numbered owner answers retain their labels as sources are deleted or earlier pages are loaded. Evidence requires current access to every source version.
-- **Stop and retry.** Stop prevents publishing an unfinished answer. A SQL read or model request already underway can finish under its timeout. Guest retries with the same request ID reuse the original response within the five-minute receipt window.
-- **Local cleanup.** Run `python -m scripts.cleanup_guest_uploads` to preview expired or retired guest uploads. Add `--apply` to sweep a batch, or use `--apply --watch` in a separate local terminal to sweep every five minutes.
-
-## How an answer is produced
-
-React requests an analysis from FastAPI. LangGraph first tries local rules and can use a typed LangChain planner for harder wording. FastAPI validates source versions, columns, reviewed definitions, and lookup keys. SQLAlchemy compiles the read-only query, PostgreSQL calculates the result, and the result feeds the answer, chart or table, and evidence CSV. A lookup requires one matching right-side row per key so that a join cannot silently double-count the base rows.
-
-### Optional model providers
-
-Use the ignored `.env` file and [.env.example](.env.example) as the settings reference. Start with `--enable-model` to enable the primary planner. Clef Flash is used for unresolved chart choices when its credentials are configured.
-
-| Option | Settings |
-| --- | --- |
-| OpenAI | `MODEL_PROVIDER=openai`, `OPENAI_API_KEY` |
-| DeepSeek | `MODEL_PROVIDER=deepseek`, `DEEPSEEK_API_KEY` |
-| Chat Completions-compatible | `MODEL_PROVIDER=compatible`, `MODEL_BASE_URL`, `MODEL_NAME`, `MODEL_API_KEY` |
-| Clef Flash chart choice | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` |
-
-A model-assisted plan may send the question, authorized dataset metadata, reviewed definitions, and bounded conversation plans. Clef Flash receives eligible chart types, group count, axis type, operation, and a coarse display intent. The app uses local chart rules when Clef is unavailable. Shared daily limits are 100 primary planner calls and 200 Clef calls. Provider quotas also apply.
-
-`python -m scripts.benchmark_chart_routing --output /tmp/daa-chart-routing.json` compares local chart policies with synthetic results. The optional `--live` flag and the launcher's `--check-clef` make provider requests.
-
-### Run isolated uploads locally
-
-The default parser checks file structure, size, and resource usage. Local ClamAV scanning can be required with `UPLOAD_SCAN_REQUIRED=true`. For the isolated mode, start `clamd` with fresh official signatures and a private Unix socket accessible to the API. Use `OfficialDatabaseOnly yes`, `FailIfCvdOlderThan 3`, `StreamMaxLength 10M`, `MaxFileSize 10M`, `MaxScanSize 64M`, `MaxThreads 2`, `MaxQueue 4`, `AlertExceedsMax yes`, and `AlertEncrypted yes`.
-
-```bash
-docker build -f scripts/upload_parser.Dockerfile -t daa-upload-parser:local .
-python -m scripts.run_workspace \
-  --upload-scanner-socket /path/to/clamd.sock \
-  --upload-parser-image daa-upload-parser:local
-```
-
-The API checks the signature age and requires a clean verdict before launching the parser. The parser runs with a read-only image, a non-root user, no outbound network, and a 512 MiB memory limit. FastAPI validates the returned review and row files. This local mode uses the host Docker socket. Public deployment requires a review of launcher permissions and scanner capacity.
-
-## Verify locally
-
-```bash
-LC_ALL=C python -m pytest -q
-npm --prefix frontend run build
-```
-
-The suite covers scoped reads, upload and quota handling, verified answers and exports, conversation recovery, and Streamlit regressions. Integration fixtures create disposable PostgreSQL databases. Keep `initdb` and `pg_ctl` on your path.
-
-## Project layout
-
-| Path | Purpose |
-| --- | --- |
-| `frontend/` | React and TypeScript workspace |
-| `portfolio_api.py` | FastAPI routes for uploads, Chat, History, and Comparison |
-| `core/` and `db/` | Typed analysis, dataset definitions, evidence, lifecycle, and PostgreSQL access |
-| `scripts/` | Local setup, cleanup, scanner integration, and benchmarks |
-| `data/demo/` and `tests/` | Bundled datasets and test fixtures |
-| `app.py`, `agent/`, and `ui/` | Original Streamlit app and analysis tools |
-
-### Original Streamlit app
-
-The repository also includes a local Streamlit app with a guided owner cleaning wizard for duplicates, missing values, types, and outliers. It supports CSV and Excel exports and session PDF reports. Use the local PostgreSQL setup above, install `requirements.txt`, and run `streamlit run app.py`. Follow the [.streamlit/secrets.toml.example](.streamlit/secrets.toml.example) template when configuring local owner access.
+The development guide covers the disposable database, owner sign-in, optional providers, and reproducible checks. [Local development](docs/local-development.md)
