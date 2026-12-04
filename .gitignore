@@ -14,7 +14,6 @@ venv/
 .pytest_cache/
 
 # Generated outputs
-charts/
 exports/
 logs/
 
@@ -25,6 +24,8 @@ logs/
 scripts/reset_guest_limit.py
 
 # Local planning / handoff notes (not for repo)
-HANDOFF.md
-tasks/
-docs/superpowers/
+/todo/
+
+# Portfolio frontend build
+/frontend/node_modules/
+/frontend/dist/

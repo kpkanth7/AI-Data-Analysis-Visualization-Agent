@@ -3,7 +3,7 @@ import hashlib
 
 import streamlit as st
 
-from db.postgres import get_guest_usage, increment_guest_query, increment_guest_upload
+from db.postgres import get_guest_usage, reserve_guest_query, reserve_guest_upload
 
 GUEST_QUERY_LIMIT = 10
 GUEST_UPLOAD_LIMIT = 5
@@ -65,16 +65,16 @@ def get_guest_limits() -> dict:
         "upload_bytes_used": usage["upload_bytes"],
         "upload_bytes_remaining": max(0, GUEST_UPLOAD_TOTAL_BYTES - usage["upload_bytes"]),
         "can_query": usage["queries"] < GUEST_QUERY_LIMIT,
-        "can_upload": True,
+        "can_upload": usage["uploads"] < GUEST_UPLOAD_LIMIT and usage["upload_bytes"] < GUEST_UPLOAD_TOTAL_BYTES,
     }
 
 
-def record_guest_query() -> None:
-    increment_guest_query(get_ip_hash())
+def admit_guest_query() -> bool:
+    return reserve_guest_query(get_ip_hash(), GUEST_QUERY_LIMIT)
 
 
-def record_guest_upload(file_bytes: int) -> None:
-    increment_guest_upload(get_ip_hash(), file_bytes)
+def admit_guest_upload(file_bytes: int) -> bool:
+    return reserve_guest_upload(get_ip_hash(), file_bytes, GUEST_UPLOAD_LIMIT, GUEST_UPLOAD_TOTAL_BYTES)
 
 
 def validate_upload_file(file) -> tuple[bool, str]:

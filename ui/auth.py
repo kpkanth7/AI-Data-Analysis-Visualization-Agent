@@ -1,17 +1,15 @@
 """Auth + session helpers. Single import surface for is_owner / get_session_id / limits."""
+from uuid import uuid4
+
 import streamlit as st
 
-from core.rate_limiter import get_guest_limits, get_browser_fingerprint
+from core.rate_limiter import admit_guest_query, admit_guest_upload, get_guest_limits
 from core.session_manager import auto_save_if_nonempty
-
-
-def _new_guest_session_id() -> str:
-    return get_browser_fingerprint()
 
 
 def init_session_state() -> None:
     if "guest_session_id" not in st.session_state:
-        st.session_state["guest_session_id"] = _new_guest_session_id()
+        st.session_state["guest_session_id"] = uuid4().hex
 
     defaults = {
         "is_owner": False,
@@ -43,7 +41,7 @@ def can_query() -> bool:
     try:
         return get_cached_limits()["can_query"]
     except Exception:
-        return st.session_state.get("_fallback_queries", 0) < 10
+        return False
 
 
 def can_upload() -> bool:
@@ -52,31 +50,43 @@ def can_upload() -> bool:
     try:
         return get_cached_limits()["can_upload"]
     except Exception:
-        return True
+        return False
 
 
-def record_query() -> None:
+def reserve_query() -> bool:
     if is_owner():
-        return
+        return True
+    if not get_session_id():
+        return False
     try:
-        from core.rate_limiter import record_guest_query
-        record_guest_query()
+        return admit_guest_query()
     except Exception:
-        st.session_state["_fallback_queries"] = st.session_state.get("_fallback_queries", 0) + 1
-    invalidate_limits_cache()
+        return False
+
+
+def reserve_upload(file_bytes: int) -> bool:
+    if is_owner():
+        return True
+    if not get_session_id():
+        return False
+    try:
+        return admit_guest_upload(file_bytes)
+    except Exception:
+        return False
 
 
 def get_cached_limits() -> dict:
     """Always-fresh DB read. No session-state caching — external resets propagate immediately."""
-    if "guest_session_id" not in st.session_state:
-        return {"queries_remaining": 10, "uploads_remaining": 5, "can_query": True, "can_upload": True}
+    unavailable = {
+        "available": False, "queries_remaining": None, "uploads_remaining": None,
+        "can_query": False, "can_upload": False,
+    }
+    if not st.session_state.get("guest_session_id"):
+        return unavailable
     try:
-        return get_guest_limits()
+        return {**get_guest_limits(), "available": True}
     except Exception:
-        return {
-            "queries_remaining": 10, "uploads_remaining": 5,
-            "can_query": True, "can_upload": True,
-        }
+        return unavailable
 
 
 def invalidate_limits_cache() -> None:
@@ -103,12 +113,23 @@ def switch_to_owner(pw: str) -> bool:
 
 
 def switch_to_guest() -> None:
-    """One-click drop owner. Preserves chat + datasets."""
-    if st.session_state.get("is_owner"):
-        auto_save_if_nonempty(st.session_state.get("chat_history", []))
+    """Drop owner privileges before discarding private session state."""
+    was_owner = is_owner()
     st.session_state["is_owner"] = False
     st.session_state["_auth_mode"] = "guest"
     st.session_state["_login_error"] = ""
+    if was_owner:
+        history = st.session_state.get("chat_history", [])
+        reset_chat_state()
+        for key in ("_cleaning", "active_dataset", "session_label", "data_uploader"):
+            st.session_state.pop(key, None)
+        for key in list(st.session_state.keys()):
+            if key.startswith(("clean_", "_explorer_", "explorer_", "_del_confirm_")):
+                del st.session_state[key]
+        try:
+            auto_save_if_nonempty(history)
+        except (OSError, TypeError, ValueError):
+            st.warning("Signed out. The owner session could not be saved.")
 
 
 def reset_chat_state() -> None:
@@ -116,6 +137,8 @@ def reset_chat_state() -> None:
     st.session_state["lc_history"] = []
     st.session_state["chart_store"] = {}
     st.session_state.pop("_last_sub_questions", None)
+    st.session_state.pop("_pending_query", None)
+    st.session_state.pop("_unsent_query", None)
     for k in list(st.session_state.keys()):
         if k.startswith("_pdf_cache_"):
             del st.session_state[k]

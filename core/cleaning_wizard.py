@@ -111,10 +111,10 @@ def run_cleaning_plan(df: pd.DataFrame, plan: dict) -> pd.DataFrame:
     out = df.copy()
     if "duplicates" in plan:
         out = apply_duplicates(out, plan["duplicates"])
-    if "types" in plan:
-        out = apply_types(out, plan["types"])
     if "nulls" in plan:
         out = apply_nulls(out, plan["nulls"])
+    if "types" in plan:
+        out = apply_types(out, plan["types"])
     if "outliers" in plan:
         out = apply_outliers(
             out,

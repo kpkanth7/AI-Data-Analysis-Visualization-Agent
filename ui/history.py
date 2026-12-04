@@ -1,9 +1,12 @@
 """History tab: browse, view, and delete saved owner sessions."""
+from html import escape
+
 import streamlit as st
 import pandas as pd
 
 from core.session_manager import list_sessions, delete_session, load_session
 from ui.auth import is_owner
+from ui.login import render_owner_login
 
 
 def render_history_tab() -> None:
@@ -16,6 +19,7 @@ def render_history_tab() -> None:
             '</div>',
             unsafe_allow_html=True,
         )
+        render_owner_login("history")
         return
 
     st.markdown("### 📜 Saved Sessions")
@@ -38,7 +42,7 @@ def render_history_tab() -> None:
             # Render a readable transcript
             for msg in messages:
                 role = msg.get("role", "")
-                content = msg.get("content", "")
+                content = escape(str(msg.get("content", "")))
                 if role == "user":
                     st.markdown(
                         f'<div style="background:#1e3a5f;padding:8px 12px;border-radius:8px;'

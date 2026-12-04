@@ -1,4 +1,7 @@
 """Multi-step cleaning wizard UI. Owner-only. Stores progress in st.session_state['_cleaning']."""
+import re
+from pathlib import Path
+
 import pandas as pd
 import streamlit as st
 
@@ -8,8 +11,11 @@ from core.cleaning_wizard import (
     apply_nulls,
     apply_types,
     apply_outliers,
+    run_cleaning_plan,
 )
 from core.dataset_profiler import ingest_dataframe, read_uploaded_file
+from core.exporter import cleaned_csv_bytes, cleaned_excel_bytes
+from ui.auth import is_owner
 
 
 STEPS = ["profile", "duplicates", "nulls", "types", "outliers", "preview", "commit"]
@@ -23,6 +29,8 @@ def _state() -> dict:
 
 
 def start_wizard(uploaded_file) -> None:
+    if not is_owner():
+        return
     df = read_uploaded_file(uploaded_file)
     st.session_state["_cleaning"] = {
         "step": "profile",
@@ -47,8 +55,12 @@ def _next(current: str) -> None:
 
 
 def _back(current: str) -> None:
-    i = STEPS.index(current)
-    _go(STEPS[max(i - 1, 0)])
+    previous = max(STEPS.index(current) - 1, 0)
+    s = _state()
+    for step in STEPS[previous:]:
+        s["plan"].pop(step, None)
+    s["df"] = run_cleaning_plan(s["df_original"], s["plan"])
+    _go(STEPS[previous])
 
 
 def _progress_bar(current: str) -> None:
@@ -59,6 +71,9 @@ def _progress_bar(current: str) -> None:
 
 def render_cleaning_wizard() -> None:
     """Renders inline. Call only when _cleaning state exists."""
+    if not is_owner():
+        cancel_wizard()
+        return
     s = _state()
     if not s:
         return
@@ -289,25 +304,58 @@ def _step_preview(s: dict) -> None:
     st.markdown("**Plan summary**")
     st.json(s["plan"])
 
+    st.markdown("**Download cleaned dataset**")
+    st.caption(
+        "Download the cleaned result without adding it to the database. "
+        "The Excel version also includes a cleaning report."
+    )
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(s["filename"]).stem).strip("._") or "dataset"
+    dl_csv, dl_excel = st.columns(2)
+    dl_csv.download_button(
+        "⬇️ Download cleaned CSV",
+        data=cleaned_csv_bytes(cleaned),
+        file_name=f"{safe_stem}_cleaned.csv",
+        mime="text/csv",
+        key="clean_download_csv",
+        use_container_width=True,
+    )
+    try:
+        excel_data = cleaned_excel_bytes(cleaned, orig, s["plan"], s["filename"])
+        dl_excel.download_button(
+            "⬇️ Download cleaned Excel + report",
+            data=excel_data,
+            file_name=f"{safe_stem}_cleaned.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="clean_download_excel",
+            use_container_width=True,
+        )
+    except ValueError as exc:
+        dl_excel.warning(str(exc))
+
+    st.markdown("**Optional: add to the app**")
+
     confirm = st.checkbox(
-        "I understand: cleaned data will replace the original table in the database.",
+        "Save the cleaned data as a new dataset.",
         key="clean_confirm",
     )
 
     c_back, c_commit = st.columns(2)
     if c_back.button("← Back", key="clean_p_back2"):
         _back("preview"); st.rerun()
-    if c_commit.button("✅ Commit & Ingest", key="clean_commit",
+    if c_commit.button("✅ Upload cleaned data", key="clean_commit",
                        type="primary", disabled=not confirm):
         _next("preview"); st.rerun()
 
 
 def _step_commit(s: dict) -> None:
+    if not is_owner():
+        cancel_wizard()
+        return
     with st.spinner("Ingesting cleaned dataset…"):
         try:
             slug = ingest_dataframe(
                 s["df"], s["filename"],
-                owner_only=True, session_id=None,
+                owner_only=True, session_id=None, infer_dates=False,
             )
             st.success(f"✅ Ingested as `{slug}` — {len(s['df']):,} rows.")
             cancel_wizard()

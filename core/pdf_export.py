@@ -1,11 +1,12 @@
 """Export utilities: PNG chart, CSV dataframe, and full-session PDF."""
 import io
 import re
-import csv
 import datetime
 from typing import Any
 
 import pandas as pd
+
+from core.csv_export import csv_bytes
 
 try:
     from fpdf import FPDF, XPos, YPos
@@ -24,11 +25,8 @@ def chart_to_png(fig) -> bytes:
 def dataframe_to_csv(rows: list[dict]) -> bytes:
     if not rows:
         return b""
-    output = io.StringIO()
-    writer = csv.DictWriter(output, fieldnames=list(rows[0].keys()))
-    writer.writeheader()
-    writer.writerows(rows)
-    return output.getvalue().encode("utf-8")
+    columns = dict.fromkeys(column for row in rows for column in row)
+    return csv_bytes(columns, ([row.get(column) for column in columns] for row in rows), encoding="utf-8")
 
 
 # ── Unicode sanitizer ─────────────────────────────────────────────────────────

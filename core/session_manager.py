@@ -1,8 +1,9 @@
 """Owner session persistence: save/load/list JSON sessions."""
 import json
-import os
 import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
 SESSIONS_DIR = Path("logs/sessions")
 
@@ -16,7 +17,7 @@ def save_session(chat_history: list, label: str = "") -> str:
     _ensure_dir()
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     safe_label = "".join(c for c in label if c.isalnum() or c in "-_ ")[:40].strip()
-    fname = f"{ts}{'_' + safe_label.replace(' ', '_') if safe_label else ''}.json"
+    fname = f"{ts}_{uuid4().hex}.json"
     path = SESSIONS_DIR / fname
 
     # Serialise: store role + text + analysis metadata (no plotly fig objects)
@@ -45,7 +46,15 @@ def save_session(chat_history: list, label: str = "") -> str:
             }
         serialisable.append(entry)
 
-    path.write_text(json.dumps({"saved_at": ts, "messages": serialisable}, indent=2))
+    payload = json.dumps({"saved_at": ts, "label": safe_label, "messages": serialisable}, indent=2)
+    with NamedTemporaryFile(dir=SESSIONS_DIR, mode="w", encoding="utf-8", delete=False) as temporary:
+        staged = Path(temporary.name)
+        try:
+            temporary.write(payload)
+            temporary.close()
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
     return str(path)
 
 
@@ -67,9 +76,10 @@ def list_sessions() -> list[dict]:
             except Exception:
                 ts_display = ts_raw
             msg_count = len(data.get("messages", []))
-            # Derive label from filename (after timestamp)
+            # Older sessions stored their label only in the filename.
             stem = p.stem
-            label = stem[16:].replace("_", " ").strip() if len(stem) > 16 else ""
+            legacy_label = stem[16:].replace("_", " ").strip() if len(stem) > 16 else ""
+            label = data.get("label", legacy_label)
             sessions.append({
                 "path": str(p),
                 "filename": p.name,

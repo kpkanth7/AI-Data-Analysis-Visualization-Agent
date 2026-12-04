@@ -1,22 +1,19 @@
 import os
 import re
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
-from typing import Any
 
 import pandas as pd
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, text
+from sqlalchemy import Column, MetaData, Table, create_engine, text
+from sqlalchemy.engine import Connection, URL, make_url
 from sqlalchemy.pool import NullPool
+from sqlalchemy.schema import DropTable
 
 load_dotenv()
 
-_BLOCKED = re.compile(
-    r"^\s*(INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE|GRANT|REVOKE|EXEC)\b",
-    re.IGNORECASE,
-)
-
+GUEST_DATASET_MAX_AGE_HOURS = 24
 
 def get_db_url() -> str:
     url = os.getenv("DATABASE_URL", "")
@@ -31,7 +28,19 @@ def get_db_url() -> str:
 
 @lru_cache(maxsize=1)
 def get_engine():
-    return create_engine(get_db_url(), poolclass=NullPool)
+    return create_engine(normalize_db_url(get_db_url()), poolclass=NullPool)
+
+
+def normalize_db_url(url: str) -> URL:
+    """Use the installed psycopg2 driver unless a driver was explicitly chosen.
+
+    SQLAlchemy 2.1 changed the default for bare PostgreSQL URLs to psycopg 3.
+    Keep the URL object intact so encoded credentials/options are not lost.
+    """
+    parsed = make_url(url)
+    if parsed.drivername in {"postgresql", "postgres"}:
+        return parsed.set(drivername="postgresql+psycopg2")
+    return parsed
 
 
 @contextmanager
@@ -39,6 +48,23 @@ def get_connection():
     engine = get_engine()
     with engine.connect() as conn:
         yield conn
+
+
+@contextmanager
+def get_read_connection():
+    with get_connection() as connection:
+        connection.exec_driver_sql("SET TRANSACTION READ ONLY")
+        connection.exec_driver_sql("SET LOCAL statement_timeout = '3s'")
+        connection.exec_driver_sql("SET LOCAL search_path = pg_catalog")
+        yield connection
+
+
+def catalog_relation(dataset: dict) -> Table:
+    """Build a relation from a dataset row already resolved in the caller's catalog."""
+    columns = dataset.get("columns_json") or []
+    if isinstance(columns, str):
+        columns = json.loads(columns)
+    return Table(dataset["slug"], MetaData(), *(Column(item["name"]) for item in columns), schema="public")
 
 
 def slugify(name: str) -> str:
@@ -52,23 +78,11 @@ def slugify(name: str) -> str:
     return name
 
 
-MAX_QUERY_ROWS = 5000
-
-
-def execute_sql(sql: str, params: dict | None = None) -> list[dict]:
-    if _BLOCKED.search(sql):
-        raise ValueError("Only SELECT statements are allowed.")
-    if ";" in sql.strip().rstrip(";"):
-        raise ValueError("Only SELECT statements are allowed.")
-    with get_connection() as conn:
-        result = conn.execute(text(sql), params or {})
-        rows = [dict(row._mapping) for row in result.fetchmany(MAX_QUERY_ROWS + 1)]
-    return rows
-
-
 def list_datasets_from_db(
     include_owner_only: bool = False,
     session_id: str | None = None,
+    *,
+    guest_max_age_hours: int | None = None,
 ) -> list[dict]:
     """
     include_owner_only=True  → owner is logged in, show demo + owner-uploaded datasets
@@ -78,23 +92,28 @@ def list_datasets_from_db(
         if include_owner_only:
             # Owner sees demo + all owner-uploaded (not guest-session datasets)
             result = conn.execute(text("""
-                SELECT name, slug, row_count, columns_json, is_demo, owner_only, session_id
+                SELECT id, name, slug, row_count, columns_json, is_demo, owner_only, session_id,
+                       profile_json -> 'analysis_definition' AS analysis_definition
                 FROM datasets
-                WHERE is_demo = TRUE OR owner_only = TRUE
+                WHERE is_demo = TRUE OR (owner_only = TRUE AND session_id IS NULL)
                 ORDER BY is_demo DESC, uploaded_at DESC
             """))
         elif session_id:
             # Guest sees demo + their session uploads
             result = conn.execute(text("""
-                SELECT name, slug, row_count, columns_json, is_demo, owner_only, session_id
+                SELECT id, name, slug, row_count, columns_json, is_demo, owner_only, session_id,
+                       profile_json -> 'analysis_definition' AS analysis_definition
                 FROM datasets
-                WHERE is_demo = TRUE OR session_id = :sid
+                WHERE is_demo = TRUE OR (owner_only = FALSE AND session_id = :sid
+                    AND (CAST(:max_age_hours AS integer) IS NULL
+                        OR uploaded_at > now() - INTERVAL '1 hour' * :max_age_hours))
                 ORDER BY is_demo DESC, uploaded_at DESC
-            """), {"sid": session_id})
+            """), {"sid": session_id, "max_age_hours": guest_max_age_hours})
         else:
             # No auth, no session — only demo
             result = conn.execute(text("""
-                SELECT name, slug, row_count, columns_json, is_demo, owner_only, session_id
+                SELECT id, name, slug, row_count, columns_json, is_demo, owner_only, session_id,
+                       profile_json -> 'analysis_definition' AS analysis_definition
                 FROM datasets
                 WHERE is_demo = TRUE
                 ORDER BY uploaded_at DESC
@@ -110,23 +129,30 @@ def register_dataset(
     is_demo: bool = False,
     owner_only: bool = False,
     session_id: str | None = None,
+    *,
+    connection: Connection | None = None,
 ) -> None:
     columns_json = json.dumps([
         {"name": col, "dtype": str(df[col].dtype)} for col in df.columns
     ])
     profile_json = json.dumps(profile)
-    with get_connection() as conn:
-        conn.execute(text("""
-            INSERT INTO datasets (name, slug, row_count, columns_json, profile_json, is_demo, owner_only, session_id)
-            VALUES (:name, :slug, :row_count, CAST(:columns_json AS jsonb), CAST(:profile_json AS jsonb),
-                    :is_demo, :owner_only, :session_id)
+    insert_row = """
+        INSERT INTO datasets (name, slug, row_count, columns_json, profile_json, is_demo, owner_only, session_id)
+        VALUES (:name, :slug, :row_count, CAST(:columns_json AS jsonb), CAST(:profile_json AS jsonb),
+                :is_demo, :owner_only, :session_id)
+    """
+    if connection is None:
+        # The bootstrap loader can refresh its existing catalog entries.
+        insert_row += """
             ON CONFLICT (slug) DO UPDATE SET
                 row_count = EXCLUDED.row_count,
                 columns_json = EXCLUDED.columns_json,
                 profile_json = EXCLUDED.profile_json,
                 owner_only = EXCLUDED.owner_only,
                 session_id = EXCLUDED.session_id
-        """), {
+        """
+    with (nullcontext(connection) if connection is not None else get_engine().begin()) as conn:
+        conn.execute(text(insert_row), {
             "name": name,
             "slug": slug,
             "row_count": len(df),
@@ -136,30 +162,31 @@ def register_dataset(
             "owner_only": owner_only,
             "session_id": session_id,
         })
-        conn.commit()
 
 
-def delete_dataset(slug: str) -> None:
+def delete_dataset(
+    slug: str, *, owner: bool = False, session_id: str | None = None, remove_metadata: bool = True,
+) -> None:
     """Remove dataset record, drop its PostgreSQL table, and purge Chroma entries."""
-    # Fetch columns before deletion for Chroma cleanup
-    columns: list[str] = []
-    with get_connection() as conn:
-        result = conn.execute(
-            text("SELECT columns_json FROM datasets WHERE slug = :slug"),
-            {"slug": slug},
-        )
-        row = result.fetchone()
-        if row and row[0]:
-            cols = row[0]
-            if isinstance(cols, str):
-                cols = json.loads(cols)
-            columns = [c["name"] for c in cols if isinstance(c, dict) and "name" in c]
-        conn.execute(text("DELETE FROM datasets WHERE slug = :slug"), {"slug": slug})
-        # Safe: slug is validated by slugify() which only allows [a-z0-9_]
-        conn.execute(text(f'DROP TABLE IF EXISTS "{slug}"'))
-        conn.commit()
+    if slug in {"datasets", "guest_usage", "comparison_runs"} or not (owner or session_id):
+        raise PermissionError("This dataset cannot be deleted in this session.")
+    with get_engine().begin() as conn:
+        row = conn.execute(text("""
+            DELETE FROM public.datasets
+            WHERE slug = :slug AND is_demo = false
+              AND ((:owner AND owner_only = true AND session_id IS NULL)
+                   OR (NOT :owner AND owner_only = false AND session_id = :session_id))
+            RETURNING columns_json
+        """), {"slug": slug, "owner": owner, "session_id": session_id}).one_or_none()
+        if row is None:
+            raise PermissionError("This dataset cannot be deleted in this session.")
+        conn.execute(DropTable(Table(slug, MetaData(), schema="public"), if_exists=True))
+    cols = row[0] or []
+    if isinstance(cols, str):
+        cols = json.loads(cols)
+    columns = [c["name"] for c in cols if isinstance(c, dict) and "name" in c]
     # Purge Chroma — failures here are non-fatal
-    if columns:
+    if columns and remove_metadata:
         try:
             from db.vector_store import remove_dataset_from_chroma
             remove_dataset_from_chroma(slug, columns)
@@ -177,7 +204,7 @@ def delete_guest_session_datasets(session_id: str) -> None:
         slugs = [r[0] for r in result.fetchall()]
     for slug in slugs:
         try:
-            delete_dataset(slug)
+            delete_dataset(slug, session_id=session_id)
         except Exception:
             pass
 
@@ -186,16 +213,16 @@ def cleanup_old_guest_datasets(max_age_hours: int = 24) -> None:
     """Remove guest datasets older than max_age_hours. Run at app startup."""
     with get_connection() as conn:
         result = conn.execute(text("""
-            SELECT slug FROM datasets
+            SELECT slug, session_id FROM datasets
             WHERE session_id IS NOT NULL
               AND is_demo = FALSE
               AND owner_only = FALSE
               AND uploaded_at < NOW() - INTERVAL '1 hour' * :hours
         """), {"hours": max_age_hours})
-        slugs = [r[0] for r in result.fetchall()]
-    for slug in slugs:
+        datasets = result.fetchall()
+    for slug, session_id in datasets:
         try:
-            delete_dataset(slug)
+            delete_dataset(slug, session_id=session_id)
         except Exception:
             pass
 
@@ -238,24 +265,34 @@ def get_guest_usage(ip_hash: str) -> dict:
         return {"queries": 0, "uploads": 0, "upload_bytes": 0}
 
 
-def increment_guest_query(ip_hash: str) -> None:
-    with get_connection() as conn:
-        conn.execute(text("""
-            INSERT INTO guest_usage (ip_hash, usage_date, queries)
+def reserve_guest_query(ip_hash: str, query_limit: int, *, connection: Connection | None = None) -> bool:
+    if query_limit < 1:
+        return False
+    with (nullcontext(connection) if connection is not None else get_engine().begin()) as conn:
+        admitted = conn.execute(text("""
+            INSERT INTO public.guest_usage (ip_hash, usage_date, queries)
             VALUES (:h, (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::DATE, 1)
             ON CONFLICT (ip_hash, usage_date) DO UPDATE
             SET queries = guest_usage.queries + 1
-        """), {"h": ip_hash})
-        conn.commit()
+            WHERE guest_usage.queries < :limit
+            RETURNING true
+        """), {"h": ip_hash, "limit": query_limit}).scalar_one_or_none()
+        return admitted is True
 
 
-def increment_guest_upload(ip_hash: str, file_bytes: int) -> None:
-    with get_connection() as conn:
-        conn.execute(text("""
-            INSERT INTO guest_usage (ip_hash, usage_date, uploads, upload_bytes)
+def reserve_guest_upload(
+    ip_hash: str, file_bytes: int, upload_limit: int, byte_limit: int, *, connection: Connection | None = None,
+) -> bool:
+    if upload_limit < 1 or not 0 <= file_bytes <= byte_limit:
+        return False
+    with (nullcontext(connection) if connection is not None else get_engine().begin()) as conn:
+        admitted = conn.execute(text("""
+            INSERT INTO public.guest_usage (ip_hash, usage_date, uploads, upload_bytes)
             VALUES (:h, (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::DATE, 1, :b)
             ON CONFLICT (ip_hash, usage_date) DO UPDATE
             SET uploads = guest_usage.uploads + 1,
                 upload_bytes = guest_usage.upload_bytes + :b
-        """), {"h": ip_hash, "b": file_bytes})
-        conn.commit()
+            WHERE guest_usage.uploads < :uploads AND guest_usage.upload_bytes + :b <= :bytes
+            RETURNING true
+        """), {"h": ip_hash, "b": file_bytes, "uploads": upload_limit, "bytes": byte_limit}).scalar_one_or_none()
+        return admitted is True

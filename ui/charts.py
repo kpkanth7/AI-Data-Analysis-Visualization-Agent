@@ -111,7 +111,7 @@ def _bar(df, x, y, title, color=None, barmode="group"):
     show_labels = barmode != "stack" and len(df) <= 12 and n_groups <= 2
     if show_labels:
         fig.update_traces(
-            texttemplate="%{y:,.0f}",
+            texttemplate="%{y:,}",
             textposition="outside",
             textfont=dict(size=10, color="#94A3B8"),
             cliponaxis=False,
@@ -121,9 +121,11 @@ def _bar(df, x, y, title, color=None, barmode="group"):
     # Pad y-axis so outside labels don't clip into title
     if show_labels and y and y in df.columns:
         try:
-            ymax = float(pd.to_numeric(df[y], errors="coerce").max())
+            values = pd.to_numeric(df[y], errors="coerce")
+            ymax = float(values.max())
             if ymax > 0:
-                fig.update_yaxes(range=[0, ymax * 1.18])
+                ymin = min(0, float(values.min()))
+                fig.update_yaxes(range=[ymin * 1.18, ymax * 1.18])
         except Exception:
             pass
     return fig

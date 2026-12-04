@@ -1,8 +1,11 @@
+from uuid import uuid4
+from contextlib import nullcontext
+
 import pandas as pd
 import numpy as np
-from sqlalchemy.pool import NullPool
+from sqlalchemy.engine import Connection
 
-from db.postgres import get_engine, register_dataset, slugify
+from db.postgres import get_engine, register_dataset
 from db.vector_store import index_dataset_in_chroma
 
 
@@ -57,26 +60,37 @@ def ingest_dataframe(
     is_demo: bool = False,
     owner_only: bool = False,
     session_id: str | None = None,
+    *,
+    infer_dates: bool = True,
+    connection: Connection | None = None,
+    index_metadata: bool = True,
 ) -> str:
-    df = infer_and_parse_dates(df)
-    slug = slugify(filename)
+    if infer_dates:
+        df = infer_and_parse_dates(df)
+    slug = f"d_{uuid4().hex}"
     profile = profile_dataframe(df)
-    engine = get_engine()
-    df.to_sql(slug, engine, if_exists="replace", index=False)
-    register_dataset(
-        filename, slug, df, profile,
-        is_demo=is_demo,
-        owner_only=owner_only,
-        session_id=session_id,
-    )
-    index_dataset_in_chroma(slug, df.columns.tolist(), profile)
+    with (nullcontext(connection) if connection is not None else get_engine().begin()) as conn:
+        df.to_sql(slug, conn, if_exists="fail", index=False)
+        register_dataset(
+            filename, slug, df, profile,
+            is_demo=is_demo,
+            owner_only=owner_only,
+            session_id=session_id,
+            connection=conn,
+        )
+    if index_metadata:
+        try:
+            index_dataset_in_chroma(slug, df.columns.tolist(), profile)
+        except Exception:
+            # The authorized PostgreSQL catalog remains available if indexing fails.
+            pass
     return slug
 
 
-def read_uploaded_file(uploaded_file) -> pd.DataFrame:
+def read_uploaded_file(uploaded_file, *, nrows: int | None = None) -> pd.DataFrame:
     name = uploaded_file.name.lower()
     if name.endswith(".csv"):
-        return pd.read_csv(uploaded_file)
+        return pd.read_csv(uploaded_file, nrows=nrows)
     elif name.endswith((".xlsx", ".xls")):
-        return pd.read_excel(uploaded_file)
+        return pd.read_excel(uploaded_file, nrows=nrows)
     raise ValueError(f"Unsupported file type: {uploaded_file.name}")

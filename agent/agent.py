@@ -13,11 +13,57 @@ from langchain_classic.agents import create_tool_calling_agent, AgentExecutor
 from agent.tools import ALL_TOOLS, set_session_context
 from agent.prompts import SYSTEM_PROMPT, DECOMPOSE_PROMPT, FOLLOWUP_PROMPT
 from agent.schema import AnalysisOutput, SubQueryResult, DecomposedQuestions, FollowUpResult
+from core.model_settings import chat_model, configured_model
+from db.postgres import reserve_guest_query
 
 load_dotenv()
 
 # Thread-local storage for step accumulation (safe for concurrent Streamlit sessions)
 _tl = threading.local()
+
+_MAX_MODEL_CALLS_PER_RUN = 12
+_MAX_MODEL_CALLS_PER_DAY = 100
+_MAX_MODEL_INPUT_BYTES = 64_000
+_MAX_MODEL_OUTPUT_TOKENS = 2_048
+_MODEL_USAGE_KEY = "legacy-model-global"
+
+
+class ModelBudgetExceeded(RuntimeError):
+    """A model call was denied before the provider was contacted."""
+
+
+class ModelBudget(BaseCallbackHandler):
+    raise_error = True
+    run_inline = True
+
+    def __init__(self):
+        self._remaining = _MAX_MODEL_CALLS_PER_RUN
+        self._lock = threading.Lock()
+
+    def on_chat_model_start(self, serialized, messages, **kwargs):
+        input_size = sum(len(str(message).encode("utf-8")) for batch in messages for message in batch)
+        if input_size > _MAX_MODEL_INPUT_BYTES:
+            raise ModelBudgetExceeded("The request exceeds the model input limit.")
+        with self._lock:
+            if self._remaining <= 0:
+                raise ModelBudgetExceeded("The analysis reached its model-call limit.")
+            try:
+                admitted = reserve_guest_query(_MODEL_USAGE_KEY, _MAX_MODEL_CALLS_PER_DAY)
+            except Exception:
+                raise ModelBudgetExceeded("Model usage could not be checked.") from None
+            if not admitted:
+                raise ModelBudgetExceeded("The local app reached its daily model-call limit.")
+            self._remaining -= 1
+
+
+def _model(budget: ModelBudget) -> ChatOpenAI:
+    try:
+        settings = configured_model(_get_openai_key())
+    except ValueError as error:
+        raise ModelBudgetExceeded(str(error)) from None
+    if settings is None:
+        raise ModelBudgetExceeded("Configure a model provider and key to use model-assisted Chat.")
+    return chat_model(settings, [budget], _MAX_MODEL_OUTPUT_TOKENS)
 
 
 class StepAccumulator(BaseCallbackHandler):
@@ -44,8 +90,6 @@ class StepAccumulator(BaseCallbackHandler):
                 self.steps[-1]["output_hint"] = f"{parsed['total_rows']} rows"
             elif "anomaly_count" in parsed:
                 self.steps[-1]["output_hint"] = f"{parsed['anomaly_count']} anomalies"
-            elif "export_path" in parsed:
-                self.steps[-1]["output_hint"] = "exported"
             elif "log_path" in parsed:
                 self.steps[-1]["output_hint"] = "saved"
         except Exception:
@@ -68,15 +112,11 @@ def _get_openai_key() -> str:
     return key
 
 
-def build_agent() -> AgentExecutor:
+def build_agent(budget: ModelBudget) -> AgentExecutor:
     parser = PydanticOutputParser(pydantic_object=AnalysisOutput)
     format_instructions = parser.get_format_instructions()
 
-    llm = ChatOpenAI(
-        model="gpt-4o-mini",
-        temperature=0,
-        api_key=_get_openai_key(),
-    )
+    llm = _model(budget)
 
     prompt = ChatPromptTemplate.from_messages([
         ("system", SYSTEM_PROMPT),
@@ -96,31 +136,35 @@ def build_agent() -> AgentExecutor:
     )
 
 
-def decompose_query(query: str) -> list[str]:
+def decompose_query(query: str, budget: ModelBudget) -> list[str]:
     """Split multi-question query into independent sub-questions via LLM. Returns [query] if single."""
     try:
-        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0, api_key=_get_openai_key())
+        llm = _model(budget)
         structured = llm.with_structured_output(DecomposedQuestions)
         result = structured.invoke(DECOMPOSE_PROMPT.format(query=query))
-        if result.is_multi and len(result.questions) >= 2:
+        if result.is_multi and 2 <= len(result.questions) <= 4:
             return result.questions
+    except ModelBudgetExceeded:
+        raise
     except Exception:
         pass
     return [query]
 
 
-def detect_followup(query: str, last_sub_questions: list[str]) -> FollowUpResult:
+def detect_followup(query: str, last_sub_questions: list[str], budget: ModelBudget) -> FollowUpResult:
     """Detect if query is a follow-up to a specific previous sub-question."""
     if not last_sub_questions:
         return FollowUpResult(is_followup=False, target_index=-1, rewritten_query=query)
     try:
-        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0, api_key=_get_openai_key())
+        llm = _model(budget)
         structured = llm.with_structured_output(FollowUpResult)
         sub_q_list = "\n".join(f"[{i + 1}] {q}" for i, q in enumerate(last_sub_questions))
         result = structured.invoke(FOLLOWUP_PROMPT.format(sub_q_list=sub_q_list, query=query))
         if result.is_followup and not (1 <= result.target_index <= len(last_sub_questions)):
             return FollowUpResult(is_followup=False, target_index=-1, rewritten_query=query)
         return result
+    except ModelBudgetExceeded:
+        raise
     except Exception:
         return FollowUpResult(is_followup=False, target_index=-1, rewritten_query=query)
 
@@ -140,9 +184,10 @@ def run_agent(
       - Non-empty list for multi-question queries (caller stores for follow-up detection).
     """
     set_session_context(is_owner=is_owner, session_id=session_id)
+    budget = ModelBudget()
 
     # ── Follow-up detection ────────────────────────────────────────────────────
-    followup = detect_followup(query, last_sub_questions or [])
+    followup = detect_followup(query, last_sub_questions or [], budget)
     if followup.is_followup:
         sub_result, steps = run_sub_agent(
             followup.rewritten_query,
@@ -150,6 +195,7 @@ def run_agent(
             chat_history,
             is_owner,
             session_id,
+            budget,
         )
         merged = AnalysisOutput(
             answer=f"Follow-up on sub-question {followup.target_index}.",
@@ -158,11 +204,11 @@ def run_agent(
         return merged, steps, []
 
     # ── Decompose ──────────────────────────────────────────────────────────────
-    sub_questions = decompose_query(query)
+    sub_questions = decompose_query(query, budget)
 
     # ── Single-question path ───────────────────────────────────────────────────
     if len(sub_questions) == 1:
-        executor = build_agent()
+        executor = build_agent(budget)
         accumulator = StepAccumulator()
         result = executor.invoke(
             {"input": sub_questions[0], "chat_history": chat_history},
@@ -180,7 +226,7 @@ def run_agent(
     all_steps: list[dict] = []
     sub_results: list[SubQueryResult] = []
     for i, sub_q in enumerate(sub_questions, start=1):
-        sub_result, steps = run_sub_agent(sub_q, i, chat_history, is_owner, session_id)
+        sub_result, steps = run_sub_agent(sub_q, i, chat_history, is_owner, session_id, budget)
         sub_results.append(sub_result)
         all_steps.extend(steps)
 
@@ -311,10 +357,11 @@ def run_sub_agent(
     lc_history: list,
     is_owner: bool,
     session_id: str | None,
+    budget: ModelBudget,
 ) -> tuple[SubQueryResult, list[dict]]:
     """Run one independent agent invocation for a single sub-question."""
     set_session_context(is_owner=is_owner, session_id=session_id)
-    executor = build_agent()
+    executor = build_agent(budget)
     accumulator = StepAccumulator()
 
     result = executor.invoke(
@@ -337,7 +384,6 @@ def run_sub_agent(
         chart_config=analysis.chart_config if analysis else None,
         data_preview=analysis.data_preview if analysis else [],
         sql_used=analysis.sql_used if analysis else None,
-        export_path=analysis.export_path if analysis else None,
     ), accumulator.steps
 
 

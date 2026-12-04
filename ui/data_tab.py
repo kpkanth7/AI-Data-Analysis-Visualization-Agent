@@ -6,11 +6,11 @@ import streamlit as st
 from db.postgres import list_datasets_from_db, delete_dataset
 from core.dataset_profiler import read_uploaded_file, ingest_dataframe
 from core.rate_limiter import (
-    record_guest_upload,
     validate_upload_file,
     GUEST_UPLOAD_LIMIT,
 )
-from ui.auth import is_owner, get_session_id, invalidate_limits_cache
+from ui.auth import is_owner, get_session_id, invalidate_limits_cache, reserve_upload, get_cached_limits
+from ui.service_status import render_service_unavailable
 from ui.cleaning_wizard_ui import (
     render_cleaning_wizard,
     start_wizard,
@@ -23,7 +23,7 @@ def _delete_with_confirm(slug: str, name: str, key_prefix: str) -> None:
     if st.session_state.get(confirm_key):
         if st.button("Confirm delete", key=f"{key_prefix}_confirm_{slug}", type="primary"):
             try:
-                delete_dataset(slug)
+                delete_dataset(slug, owner=is_owner(), session_id=get_session_id())
                 invalidate_limits_cache()
                 st.session_state.pop(confirm_key, None)
                 st.rerun()
@@ -89,6 +89,9 @@ def _render_upload_section(owner: bool, sid: str, active_count: int) -> None:
     _section_header("⬆️ Upload Dataset")
 
     if not owner:
+        if not get_cached_limits()["available"]:
+            render_service_unavailable("Usage", "upload_usage")
+            return
         if active_count >= GUEST_UPLOAD_LIMIT:
             st.warning(
                 f"Session file limit reached ({GUEST_UPLOAD_LIMIT} files). "
@@ -100,7 +103,7 @@ def _render_upload_section(owner: bool, sid: str, active_count: int) -> None:
             f"10 MB max per file · CSV or Excel"
         )
     else:
-        st.caption("Upload directly, or use **Clean & Upload** for a guided cleaning wizard.")
+        st.caption("Upload directly, or use **Clean Dataset** to clean, download, or upload the result.")
 
     uploaded = st.file_uploader(
         "CSV or Excel",
@@ -122,6 +125,9 @@ def _render_upload_section(owner: bool, sid: str, active_count: int) -> None:
     b1, b2 = st.columns(2)
     with b1:
         if st.button("⬆️ Upload", key="btn_plain_upload", type="primary", use_container_width=True):
+            if not reserve_upload(file_size):
+                st.warning("Upload unavailable or daily upload limit reached.")
+                return
             with st.status(f"Ingesting {uploaded.name}…"):
                 try:
                     df = read_uploaded_file(uploaded)
@@ -130,9 +136,6 @@ def _render_upload_section(owner: bool, sid: str, active_count: int) -> None:
                         owner_only=owner,
                         session_id=None if owner else sid,
                     )
-                    if not owner:
-                        record_guest_upload(file_size)
-                        invalidate_limits_cache()
                     st.success(f"✅ `{slug}` — {len(df):,} rows")
                     st.rerun()
                 except Exception as e:
@@ -140,7 +143,7 @@ def _render_upload_section(owner: bool, sid: str, active_count: int) -> None:
 
     with b2:
         if owner:
-            if st.button("🧹 Clean & Upload", key="btn_clean_upload", use_container_width=True):
+            if st.button("🧹 Clean Dataset", key="btn_clean_upload", use_container_width=True):
                 try:
                     start_wizard(uploaded)
                     st.rerun()
@@ -172,7 +175,7 @@ def render_data_tab() -> None:
     try:
         all_ds = list_datasets_from_db(include_owner_only=owner, session_id=sid)
     except Exception as e:
-        st.error(f"Could not load datasets: {e}")
+        render_service_unavailable("Dataset", "data", e)
         return
 
     demo_ds = [d for d in all_ds if d.get("is_demo")]

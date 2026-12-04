@@ -1,0 +1,4 @@
+*
+!scripts/
+!scripts/inspect_upload.py
+!scripts/upload_parser.Dockerfile

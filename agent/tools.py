@@ -1,16 +1,16 @@
 import json
 import datetime
 import os
+import re
 import threading
 from typing import Optional
 
 import pandas as pd
 from langchain.tools import tool
+from sqlalchemy import Text, cast, func, select
 
-from db.postgres import execute_sql, list_datasets_from_db, get_engine, MAX_QUERY_ROWS
-from db.vector_store import search_metadata
+from db.postgres import catalog_relation, get_read_connection, list_datasets_from_db
 from core.anomaly import detect_anomalies, detect_trends
-from core.exporter import export_to_excel
 
 # Thread-local session context set by run_agent before each invocation
 _ctx = threading.local()
@@ -28,24 +28,34 @@ def _get_ctx() -> dict:
     }
 
 
-def _accessible_slugs() -> set[str]:
-    """Return the set of table slugs the current session can query."""
+_ANALYSIS_ROW_LIMIT = 50_000
+
+
+def _accessible_datasets() -> list[dict]:
     ctx = _get_ctx()
-    datasets = list_datasets_from_db(
+    return list_datasets_from_db(
         include_owner_only=ctx["is_owner"],
         session_id=ctx["session_id"],
     )
-    return {d["slug"] for d in datasets}
 
 
-def _guard_table(table: str) -> None:
-    """Raise if the table is not accessible in the current session."""
-    allowed = _accessible_slugs()
-    if table not in allowed:
-        raise PermissionError(
-            f"Table '{table}' is not accessible in this session. "
-            f"Available: {sorted(allowed)}"
-        )
+def _authorized_relation(table: str):
+    dataset = next((item for item in _accessible_datasets() if item["slug"] == table), None)
+    if dataset is None:
+        raise PermissionError("Dataset unavailable in this session.")
+    return catalog_relation(dataset)
+
+
+def _read_analysis_columns(table: str, *names: str) -> pd.DataFrame:
+    relation = _authorized_relation(table)
+    if set(names).difference(relation.c.keys()):
+        raise PermissionError("Column unavailable in this dataset.")
+    query = select(*(relation.c[name] for name in dict.fromkeys(names))).limit(_ANALYSIS_ROW_LIMIT + 1)
+    with get_read_connection() as connection:
+        data = pd.read_sql(query, connection)
+    if len(data) > _ANALYSIS_ROW_LIMIT:
+        raise ValueError(f"Analysis requires a dataset with up to {_ANALYSIS_ROW_LIMIT:,} rows.")
+    return data
 
 
 @tool
@@ -74,52 +84,66 @@ def list_datasets(dummy: str = "") -> str:
 
 @tool
 def search_metadata_tool(query: str) -> str:
-    """Semantic search over column names and table metadata. Use to find relevant columns before writing SQL."""
+    """Find columns by name in this session's authorized dataset catalog."""
     try:
-        results = search_metadata(query, n_results=8)
-        if not results:
+        terms = set(re.findall(r"[^\W_]+", query.casefold()))
+        if not terms:
             return "No matching columns found."
-        return "\n".join(r["doc"] for r in results)
-    except Exception as e:
-        return f"Error searching metadata: {e}"
+        ctx = _get_ctx()
+        datasets = list_datasets_from_db(include_owner_only=ctx["is_owner"], session_id=ctx["session_id"])
+        matches = []
+        for dataset in datasets:
+            columns = dataset.get("columns_json") or []
+            if isinstance(columns, str):
+                columns = json.loads(columns)
+            for column in columns:
+                name = column["name"]
+                words = set(re.findall(r"[^\W_]+", name.casefold()))
+                if words & terms:
+                    matches.append(f"table: {dataset['slug']}, column: {name}, type: {column['dtype']}")
+                    if len(matches) == 8:
+                        return "\n".join(matches)
+        return "\n".join(matches) or "No matching columns found."
+    except Exception:
+        return "Dataset metadata is temporarily unavailable."
 
 
 @tool
-def query_sql(sql: str) -> str:
-    """Run a SELECT SQL query against PostgreSQL. Returns up to MAX_QUERY_ROWS rows as JSON.
-    If `truncated` is true, the underlying result exceeded the cap — add LIMIT or aggregate."""
+def read_dataset(
+    table: str,
+    columns: Optional[list[str]] = None,
+    equals: Optional[dict[str, str]] = None,
+    count_only: bool = False,
+    limit: int = 100,
+) -> str:
+    """Read rows or count exact matches in one available dataset. Use catalog column names and text equality filters."""
     try:
-        rows = execute_sql(sql)
-        truncated = len(rows) > MAX_QUERY_ROWS
-        if truncated:
-            rows = rows[:MAX_QUERY_ROWS]
-        if not rows:
-            return json.dumps({"total_rows": 0, "preview": [], "all_rows": [], "truncated": False})
+        relation = _authorized_relation(table)
+        names = relation.c.keys()
+        selected = list(dict.fromkeys(columns or names))
+        filters = equals or {}
+        if set(selected).union(filters).difference(names):
+            return "Access denied: column unavailable in this dataset."
+        if not 1 <= limit <= 100 or len(filters) > 10 or any(len(value) > 2048 for value in filters.values()):
+            return "Choose a preview limit of 1–100 rows and up to 10 short equality filters."
+        if not count_only and not selected:
+            return "This dataset has no columns to preview."
+
+        conditions = [cast(relation.c[name], Text) == value for name, value in filters.items()]
+        with get_read_connection() as connection:
+            if count_only:
+                count = connection.scalar(select(func.count()).select_from(relation).where(*conditions))
+                return json.dumps({"total_rows": count})
+            statement = select(*(relation.c[name] for name in selected)).where(*conditions).limit(limit + 1)
+            rows = [dict(row) for row in connection.execute(statement).mappings()]
+        visible = rows[:limit]
         return json.dumps({
-            "total_rows": len(rows),
-            "preview": rows[:10],
-            "all_rows": rows,
-            "truncated": truncated,
-            "row_cap": MAX_QUERY_ROWS,
+            "preview": visible[:10], "all_rows": visible, "truncated": len(rows) > limit,
         }, default=str)
-    except Exception as e:
-        return f"SQL error: {e}"
-
-
-@tool
-def query_pandas(table: str, expression: str) -> str:
-    """Run a pandas .query() expression on a table. Good for complex string/date filters."""
-    try:
-        _guard_table(table)
-        engine = get_engine()
-        df = pd.read_sql_table(table, engine)
-        result = df.query(expression)
-        rows = result.head(100).to_dict(orient="records")
-        return json.dumps({"total_rows": len(result), "preview": rows[:10], "all_rows": rows}, default=str)
-    except PermissionError as e:
-        return f"Access denied: {e}"
-    except Exception as e:
-        return f"Pandas query error: {e}"
+    except PermissionError as exc:
+        return f"Access denied: {exc}"
+    except Exception:
+        return "Dataset rows are temporarily unavailable."
 
 
 @tool
@@ -128,9 +152,7 @@ def compute_stats(table: str, column: str, metrics: Optional[list[str]] = None) 
     if metrics is None:
         metrics = ["sum", "avg", "min", "max", "count", "std"]
     try:
-        _guard_table(table)
-        engine = get_engine()
-        df = pd.read_sql_table(table, engine)
+        df = _read_analysis_columns(table, column)
         series = pd.to_numeric(df[column], errors="coerce").dropna()
         metric_map = {
             "sum": lambda s: float(s.sum()),
@@ -153,9 +175,7 @@ def compute_stats(table: str, column: str, metrics: Optional[list[str]] = None) 
 def detect_anomalies_tool(table: str, column: str, method: str = "both") -> str:
     """Detect anomalies/outliers in a numeric column using z-score and IQR methods."""
     try:
-        _guard_table(table)
-        engine = get_engine()
-        df = pd.read_sql_table(table, engine)
+        df = _read_analysis_columns(table, column)
         result = detect_anomalies(df, column, method=method)
         anomalies = result[result["is_anomaly"]].head(50)
         anomaly_count = int(result["is_anomaly"].sum())
@@ -165,7 +185,7 @@ def detect_anomalies_tool(table: str, column: str, method: str = "both") -> str:
             "normal_count": len(result) - anomaly_count,
             "anomaly_pct": round(anomaly_count / len(result) * 100, 2),
             "anomalies": anomalies.to_dict(orient="records"),
-            "full_data_for_chart": result[["is_anomaly", column, "severity"]].to_dict(orient="records"),
+            "full_data_for_chart": result[["is_anomaly", column, "severity"]].head(500).to_dict(orient="records"),
         }, default=str)
     except PermissionError as e:
         return f"Access denied: {e}"
@@ -177,9 +197,7 @@ def detect_anomalies_tool(table: str, column: str, method: str = "both") -> str:
 def detect_trends_tool(table: str, date_col: str, value_col: str, window: int = 7) -> str:
     """Detect trends in time-series data. Returns rolling average and growth rates."""
     try:
-        _guard_table(table)
-        engine = get_engine()
-        df = pd.read_sql_table(table, engine)
+        df = _read_analysis_columns(table, date_col, value_col)
         result = detect_trends(df, date_col, value_col, window=window)
         return json.dumps({
             "total_periods": len(result),
@@ -227,32 +245,12 @@ def create_visualization(
     return json.dumps(config, default=str)
 
 
-@tool
-def export_data(table: str, sql: Optional[str] = None) -> str:
-    """Export a table or SQL query result to a styled Excel file. Returns the file path."""
-    try:
-        _guard_table(table)
-        engine = get_engine()
-        if sql:
-            df = pd.read_sql(sql, engine)
-        else:
-            df = pd.read_sql_table(table, engine)
-        path = export_to_excel(df, title=f"{table} Export")
-        return json.dumps({"export_path": path, "rows": len(df), "columns": list(df.columns)})
-    except PermissionError as e:
-        return f"Access denied: {e}"
-    except Exception as e:
-        return f"Export error: {e}"
-
-
 ALL_TOOLS = [
     list_datasets,
     search_metadata_tool,
-    query_sql,
-    query_pandas,
+    read_dataset,
     compute_stats,
     detect_anomalies_tool,
     detect_trends_tool,
     create_visualization,
-    export_data,
 ]

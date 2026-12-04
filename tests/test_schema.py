@@ -5,7 +5,6 @@ def test_analysis_output_defaults():
     out = AnalysisOutput(answer="Revenue is $1M")
     assert out.answer == "Revenue is $1M"
     assert out.sub_results == []
-    assert out.export_path is None
     assert out.queries_used == []
     assert out.datasets_used == []
 

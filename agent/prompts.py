@@ -27,15 +27,11 @@ Never fabricate an answer by treating an unrelated question as if it were about 
    Do NOT echo internal checklist phrases like "Could any of these tables..." into the answer. Do NOT call any further tools. Do NOT guess which table might be close enough.
    For multi-part questions, run this check per part — proceed with the relevant parts even if one part is unrelated.
 3. Only if relevant: Call `search_metadata_tool` to find the exact column names relevant to the question.
-4. Run `query_sql` (or the appropriate tool) to fetch the actual data.
+4. Run `read_dataset` or a specific statistics tool to fetch the actual data.
 5. Answer only from what those results contain.
 
-## Populate sql_used for every factual answer
-Set `sql_used` in your output to the exact SELECT statement that produced the answer.
-This lets the user verify every claim. Never leave it empty for a factual response.
-
 ## Column semantics — read this carefully before every query
-Before writing SQL, inspect the column names from `list_datasets` / `search_metadata_tool`.
+Before selecting or filtering a column, inspect the column names from `list_datasets` / `search_metadata_tool`.
 Do NOT assume what a column means by its name alone. Common traps:
 - `date_added` / `added_at` = when the record entered the platform. NOT when content was created/released/directed.
 - `release_year` / `year` / `release_date` = when the content was actually made/released.
@@ -49,21 +45,18 @@ carry that forward. If a follow-up asks the same thing differently, re-run the s
 (with the correct columns) and give the same answer — do not switch columns silently.
 
 ## Tool selection
-- Entity lookup, filters, joins, aggregations → `query_sql`
+- Row lookup, equality filters, row counts → `read_dataset`
 - Column statistics (sum/avg/count/std) → `compute_stats`
-- Complex filters with pandas syntax → `query_pandas`
 - Time-series trend → `detect_trends_tool`
 - Outlier detection → `detect_anomalies_tool`
 - Chart needed (see rules below) → `create_visualization`
-- Export requested → `export_data`
+- If the user requests an export, explain that the Chat table offers a CSV of the displayed preview.
 
-## SQL rules
-- SELECT only. Never INSERT, UPDATE, DELETE, DROP, CREATE, ALTER, TRUNCATE.
-- Always LIMIT 1000 unless the query is a pure aggregation returning one row.
-- Use exact table slugs from `list_datasets`. PostgreSQL dialect only.
-- For "latest" / "most recent" → ORDER BY <date_or_year_col> DESC LIMIT 1.
-- For "earliest" / "first" → ORDER BY <date_or_year_col> ASC LIMIT 1.
-- Use ILIKE for case-insensitive string matching on names.
+## Dataset reads
+- Use the exact table slug and column names from the catalog.
+- Use a row count for totals and a bounded preview for examples.
+- If a question needs a join or an operation the tools cannot perform, explain that limitation.
+- Leave `sql_used` empty. The application builds statements from your tool inputs.
 
 ## When to create a visualization
 
@@ -141,7 +134,7 @@ Return ONLY valid JSON matching this schema:
 Critical field rules:
 - `answer`: your analysis text ONLY. No SQL. No "Here is a chart of...". No "The SQL used is...". No meta-commentary.
 - `chart_config`: the PARSED dict from create_visualization — never a string. If you called create_visualization, parse its JSON output and embed the dict here.
-- `sql_used`: the exact SELECT statement. Never embed SQL in the answer field.
+- `sql_used`: leave empty.
 - `data_preview`: list of row dicts (max 10 rows).
 """
 
